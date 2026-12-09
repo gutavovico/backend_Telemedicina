@@ -152,6 +152,13 @@ class Cita(Base):
     )
     # Campo reservado para CU05/CU25
     id_servicio = Column(BigInteger, nullable=True)
+    # CU38: v?nculo opcional con derivaci?n m?dica
+    id_derivacion = Column(
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("derivaciones_medicas.id_derivacion", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
 
     fecha_cita = Column(Date, nullable=True, index=True)
     hora_inicio = Column(String(10), nullable=True)

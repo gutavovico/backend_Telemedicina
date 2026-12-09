@@ -10,6 +10,7 @@ from app.modules.medical_records.prescriptions.router import (
     router as prescriptions_router,
     medicamentos_router,
 )
+from app.modules.medical_records.certificates.router import router as certificates_router
 from app.modules.medical_records.tratamientos.avisos_router import router as tratamientos_avisos_router
 from app.modules.medical_records.tratamientos.router import router as tratamientos_router
 from app.modules.medical_records.triage.router import router as triage_router
@@ -43,6 +44,9 @@ router.include_router(clinical_documents_pacientes_router)
 # CU16: Recetas Médicas Digitales
 router.include_router(prescriptions_router)
 router.include_router(medicamentos_router)
+
+# CU37: Certificados Médicos Digitales
+router.include_router(certificates_router)
 
 # CU17: Rutas literales de avisos antes de los identificadores de tratamiento
 router.include_router(tratamientos_avisos_router)

@@ -11,6 +11,7 @@ from app.modules.appointments.consultas.router import router as consultas_router
 from app.modules.appointments.live_queue.router import router as live_queue_router
 from app.modules.appointments.lista_espera.router import router as lista_espera_router
 from app.modules.appointments.specialist_search.router import router as specialist_search_router
+from app.modules.appointments.referrals.router import router as referrals_router
 
 router = APIRouter()
 
@@ -46,6 +47,9 @@ router.include_router(specialist_search_router)
 router.include_router(specialist_search_router, prefix="/api/v1")
 
 # 4. Rutas de Consultas y Citas Médicas (CU25)
+# 3d. Derivaciones médicas (CU38)
+router.include_router(referrals_router)
+
 router.include_router(consultas_router, prefix="/appointments/consultas")
 router.include_router(consultas_router, prefix="/citas")
 router.include_router(consultas_router, prefix="/appointments/citas")

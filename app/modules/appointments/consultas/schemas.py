@@ -17,7 +17,7 @@ class CitaBase(BaseModel):
 
 
 class CitaCreate(CitaBase):
-    pass
+    id_derivacion: Optional[int] = Field(None, description="ID de derivación médica origen (CU38)")
 
 
 class CitaUpdate(BaseModel):
@@ -31,6 +31,8 @@ class CitaUpdate(BaseModel):
     estado: Optional[str] = None
     tipo_consulta: Optional[str] = None
     notas: Optional[str] = None
+    id_derivacion: Optional[int] = None
+    id_derivacion: Optional[int] = None
 
 
 class CitaResponse(BaseModel):

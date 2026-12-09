@@ -18,6 +18,7 @@ from app.modules.appointments.consultas.schemas import (
     HorarioSlot,
 )
 from app.modules.medical_records.models import Paciente
+from app.modules.appointments.referrals.service import vincular_cita_a_derivacion, liberar_derivacion_por_cita_cancelada
 from app.modules.auth.models import Clinica, Usuario
 from app.core.tenant_status import CANONICAL_SUSPENDED, canonical_tenant_status
 
@@ -222,6 +223,16 @@ def crear_cita(
         notas=datos.notas,
     )
     db.add(nueva_cita)
+    db.flush()
+    if getattr(datos, 'id_derivacion', None):
+        vincular_cita_a_derivacion(
+            db,
+            tenant_id=tenant_id,
+            id_derivacion=datos.id_derivacion,
+            id_cita=nueva_cita.id_cita,
+            id_paciente=datos.id_paciente,
+            id_especialidad=datos.id_especialidad,
+        )
     db.commit()
     db.refresh(nueva_cita)
     from app.modules.communications.notificaciones.hooks import notificar_cita_creada
@@ -397,6 +408,10 @@ def actualizar_cita(
         except Exception:
             pass
 
+    # CU38: liberar derivación si la cita vinculada se cancela
+    if (cita.estado or "").upper() == "CANCELADA" and estado_anterior != "CANCELADA":
+        liberar_derivacion_por_cita_cancelada(db, tenant_id=cita.id_clinica, id_cita=cita.id_cita)
+
     db.commit()
     db.refresh(cita)
     from app.modules.communications.notificaciones.hooks import notificar_cita_actualizada
@@ -439,6 +454,7 @@ def eliminar_cita(
         "id_servicio": cita.id_servicio,
         "id_cita": cita.id_cita,
     }
+    liberar_derivacion_por_cita_cancelada(db, tenant_id=cita.id_clinica, id_cita=cita.id_cita)
     db.delete(cita)
     db.commit()
 
