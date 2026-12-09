@@ -1,3 +1,4 @@
+from pathlib import Path
 """Endpoints del Sprint 5: CU37 al CU48."""
 import hashlib
 import json
@@ -264,20 +265,48 @@ class IdentidadFotosIn(BaseModel):
     prueba_vida_ok: bool
 
 
-def _comparar_deepface(doc_b64: str, selfie_b64: str):
-    """DeepFace (modelo Facenet ya entrenado) compara los dos rostros. Las imágenes solo se usan en memoria."""
+def _imagen_bgr(b64: str):
     import base64
     import io
     import numpy as np
     from PIL import Image
-    from deepface import DeepFace
+    return np.asarray(Image.open(io.BytesIO(base64.b64decode(b64.split(",")[-1]))).convert("RGB"))[:, :, ::-1].copy()
 
-    def img(b):
-        return np.asarray(Image.open(io.BytesIO(base64.b64decode(b.split(",")[-1]))).convert("RGB"))[:, :, ::-1]
-    r = DeepFace.verify(img(doc_b64), img(selfie_b64), model_name="Facenet", detector_backend="opencv",
-                        enforce_detection=True)
+
+def _comparar_sface(doc_b64: str, selfie_b64: str):
+    """OpenCV YuNet (detección) + SFace (embedding): liviano, entra en el servidor gratis (~40 MB)."""
+    import cv2
+    m = Path(__file__).parent / "modelos"
+
+    def rasgos(b64):
+        im = _imagen_bgr(b64)
+        esc = 640 / max(im.shape[:2])
+        if esc < 1:
+            im = cv2.resize(im, None, fx=esc, fy=esc)
+        det = cv2.FaceDetectorYN.create(str(m / "rostro_yunet.onnx"), "", (im.shape[1], im.shape[0]), 0.8)
+        _, caras = det.detect(im)
+        if caras is None or len(caras) == 0:
+            raise ValueError("sin rostro")
+        cara = max(caras, key=lambda c: c[2] * c[3])
+        rec = cv2.FaceRecognizerSF.create(str(m / "rostro_sface.onnx"), "")
+        return rec, rec.feature(rec.alignCrop(im, cara))
+
+    rec, a = rasgos(doc_b64)
+    _, b = rasgos(selfie_b64)
+    sim = float(rec.match(a, b, cv2.FaceRecognizerSF_FR_COSINE))
+    return sim >= 0.363, round(sim, 4)  # umbral coseno publicado por OpenCV para SFace
+
+
+def _comparar_deepface(doc_b64: str, selfie_b64: str):
+    """DeepFace (Facenet) si está instalado; si no (servidor gratis), SFace de OpenCV."""
+    try:
+        from deepface import DeepFace
+    except ImportError:
+        return (*_comparar_sface(doc_b64, selfie_b64), "OpenCV SFace")
+    r = DeepFace.verify(_imagen_bgr(doc_b64), _imagen_bgr(selfie_b64), model_name="Facenet",
+                        detector_backend="opencv", enforce_detection=True)
     # similitud = 1 - distancia coseno; DeepFace decide con su umbral validado para Facenet
-    return bool(r["verified"]), round(1 - float(r["distance"]), 4)
+    return bool(r["verified"]), round(1 - float(r["distance"]), 4), "DeepFace Facenet"
 
 
 @router.post("/identidad/verificar-fotos")
@@ -294,7 +323,7 @@ def verificar_identidad_fotos(datos: IdentidadFotosIn, db: Db, user: UsuarioActu
     if v.estado in ("VERIFICADO", "EN_REVISION"):
         raise HTTPException(409, f"La verificación ya está en estado {v.estado}")
     try:
-        coincide, sim = _comparar_deepface(datos.foto_documento, datos.selfie)
+        coincide, sim, metodo = _comparar_deepface(datos.foto_documento, datos.selfie)
     except ValueError:
         raise HTTPException(422, "No se detectó un rostro claro en el carnet o en la selfie; repita las fotos")
     except ImportError:
@@ -304,9 +333,9 @@ def verificar_identidad_fotos(datos: IdentidadFotosIn, db: Db, user: UsuarioActu
     v.estado = "VERIFICADO" if coincide else ("EN_REVISION" if v.intentos >= 3 else "SIN_VERIFICAR")
     v.actualizado_en = _ahora()
     db.flush()
-    auditar(db, user, tenant_id, "verificaciones_identidad", v.id, "VERIFICAR_IDENTIDAD", f"{v.estado} (DeepFace)")
+    auditar(db, user, tenant_id, "verificaciones_identidad", v.id, "VERIFICAR_IDENTIDAD", f"{v.estado} ({metodo})")
     db.commit()
-    return {"estado": v.estado, "similitud": v.similitud, "intentos": v.intentos, "metodo": "DeepFace Facenet"}
+    return {"estado": v.estado, "similitud": v.similitud, "intentos": v.intentos, "metodo": metodo}
 
 
 @router.get("/identidad/revision")

@@ -124,10 +124,10 @@ class Sprint5Test(unittest.TestCase):
         from unittest import mock
         foto = "A" * 200
         c = self.como("PACIENTE")
-        with mock.patch("app.modules.sprint5.router._comparar_deepface", return_value=(True, 0.71)):
+        with mock.patch("app.modules.sprint5.router._comparar_deepface", return_value=(True, 0.71, "OpenCV SFace")):
             r = c.post(f"{P}/identidad/verificar-fotos", json={"foto_documento": foto, "selfie": foto, "prueba_vida_ok": True})
         self.assertEqual(r.json()["estado"], "VERIFICADO")
-        self.assertEqual(r.json()["metodo"], "DeepFace Facenet")
+        self.assertEqual(r.json()["metodo"], "OpenCV SFace")
         with mock.patch("app.modules.sprint5.router._comparar_deepface", side_effect=ValueError("sin rostro")):
             r = self.como("PACIENTE").post(f"{P}/identidad/verificar-fotos",
                                           json={"foto_documento": foto, "selfie": foto, "prueba_vida_ok": True})

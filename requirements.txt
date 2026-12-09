@@ -62,3 +62,4 @@ tzdata>=2024.1
 apscheduler>=3.10.0
 numpy>=1.26
 onnxruntime>=1.18  # CU43: clasificador de lesiones de piel (ONNX)
+opencv-python-headless>=4.9  # CU39: reconocimiento facial liviano (YuNet + SFace)
