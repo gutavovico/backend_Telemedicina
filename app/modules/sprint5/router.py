@@ -298,7 +298,20 @@ def _comparar_sface(doc_b64: str, selfie_b64: str):
 
 
 def _comparar_deepface(doc_b64: str, selfie_b64: str):
-    """DeepFace (Facenet) si está instalado; si no (servidor gratis), SFace de OpenCV."""
+    """DeepFace (Facenet): servicio remoto (DEEPFACE_URL), o local si está instalado; si no, SFace de OpenCV."""
+    import os
+    url = os.getenv("DEEPFACE_URL", "").rstrip("/")
+    if url:
+        import httpx
+        try:
+            r = httpx.post(f"{url}/verificar", json={"foto_documento": doc_b64, "selfie": selfie_b64}, timeout=90)
+            if r.status_code == 422:
+                raise ValueError("sin rostro")
+            r.raise_for_status()
+            d = r.json()
+            return bool(d["coincide"]), float(d["similitud"]), "DeepFace Facenet"
+        except httpx.HTTPError:
+            pass  # servicio dormido o caído: se usa SFace para no bloquear al paciente
     try:
         from deepface import DeepFace
     except ImportError:
