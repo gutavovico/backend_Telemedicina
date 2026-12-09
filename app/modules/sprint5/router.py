@@ -258,6 +258,57 @@ def verificar_identidad(datos: IdentidadIn, db: Db, user: UsuarioActual, tenant_
     return {"estado": v.estado, "similitud": v.similitud, "intentos": v.intentos}
 
 
+class IdentidadFotosIn(BaseModel):
+    foto_documento: str = Field(min_length=100, description="JPEG en base64 del anverso del carnet")
+    selfie: str = Field(min_length=100, description="JPEG en base64 de la selfie")
+    prueba_vida_ok: bool
+
+
+def _comparar_deepface(doc_b64: str, selfie_b64: str):
+    """DeepFace (modelo Facenet ya entrenado) compara los dos rostros. Las imágenes solo se usan en memoria."""
+    import base64
+    import io
+    import numpy as np
+    from PIL import Image
+    from deepface import DeepFace
+
+    def img(b):
+        return np.asarray(Image.open(io.BytesIO(base64.b64decode(b.split(",")[-1]))).convert("RGB"))[:, :, ::-1]
+    r = DeepFace.verify(img(doc_b64), img(selfie_b64), model_name="Facenet", detector_backend="opencv",
+                        enforce_detection=True)
+    # similitud = 1 - distancia coseno; DeepFace decide con su umbral validado para Facenet
+    return bool(r["verified"]), round(1 - float(r["distance"]), 4)
+
+
+@router.post("/identidad/verificar-fotos")
+def verificar_identidad_fotos(datos: IdentidadFotosIn, db: Db, user: UsuarioActual, tenant_id: Tenant):
+    """CU39 con DeepFace: compara el rostro del carnet con la selfie (las fotos no se guardan)."""
+    exigir_rol(user, PACIENTE)
+    if not datos.prueba_vida_ok:
+        raise HTTPException(422, "La prueba de vida no fue superada")
+    pac = paciente_del_usuario(db, user, tenant_id)
+    v = db.query(VerificacionIdentidad).filter_by(id_paciente=pac.id_paciente, id_clinica=tenant_id).first()
+    if v is None:
+        v = VerificacionIdentidad(id_clinica=tenant_id, id_paciente=pac.id_paciente, intentos=0)
+        db.add(v)
+    if v.estado in ("VERIFICADO", "EN_REVISION"):
+        raise HTTPException(409, f"La verificación ya está en estado {v.estado}")
+    try:
+        coincide, sim = _comparar_deepface(datos.foto_documento, datos.selfie)
+    except ValueError:
+        raise HTTPException(422, "No se detectó un rostro claro en el carnet o en la selfie; repita las fotos")
+    except ImportError:
+        raise HTTPException(503, "El servicio de reconocimiento facial no está instalado en el servidor")
+    v.intentos = (v.intentos or 0) + 1
+    v.similitud = sim
+    v.estado = "VERIFICADO" if coincide else ("EN_REVISION" if v.intentos >= 3 else "SIN_VERIFICAR")
+    v.actualizado_en = _ahora()
+    db.flush()
+    auditar(db, user, tenant_id, "verificaciones_identidad", v.id, "VERIFICAR_IDENTIDAD", f"{v.estado} (DeepFace)")
+    db.commit()
+    return {"estado": v.estado, "similitud": v.similitud, "intentos": v.intentos, "metodo": "DeepFace Facenet"}
+
+
 @router.get("/identidad/revision")
 def pendientes_revision(db: Db, user: UsuarioActual, tenant_id: Tenant):
     exigir_rol(user, RECEPCION, ADMIN)
@@ -382,13 +433,15 @@ ORDEN = {"ALTA": 0, "MEDIA": 1, "BAJA": 2}
 def crear_asincrona(datos: AsincronaIn, db: Db, user: UsuarioActual, tenant_id: Tenant):
     exigir_rol(user, PACIENTE)
     pac = paciente_del_usuario(db, user, tenant_id)
-    prioridad, puntaje, horas = A.priorizar(datos.descripcion, len(datos.fotos))
+    prob_imagen = A.probabilidad_lesion(datos.fotos)
+    prioridad, puntaje, horas = A.priorizar(datos.descripcion, len(datos.fotos), prob_imagen)
     c = ConsultaAsincrona(id_clinica=tenant_id, id_paciente=pac.id_paciente, descripcion=datos.descripcion,
                           fotos=datos.fotos, prioridad=prioridad, puntaje_ia=puntaje,
                           plazo=_ahora() + timedelta(hours=horas))
     db.add(c)
     db.commit()
-    return {"id": c.id, "prioridad": prioridad, "puntaje_ia": puntaje, "plazo_horas": horas}
+    return {"id": c.id, "prioridad": prioridad, "puntaje_ia": puntaje, "plazo_horas": horas,
+            "probabilidad_lesion": prob_imagen}
 
 
 @router.get("/consultas-asincronas")
@@ -436,13 +489,19 @@ def analizar_tos(datos: TosIn, db: Db, user: UsuarioActual, tenant_id: Tenant):
     except ValueError as e:
         raise HTTPException(422, str(e))
     clase, conf = A.clasificar_tos(car)
+    metodo = "reglas"
+    modelo = A.modelo_tos()
+    if clase != "SIN_TOS" and modelo is not None:
+        clase, conf = A.predecir_tos(A.vector_tos(datos.muestras, datos.fs), modelo)
+        metodo = "MLP COUGHVID"
+    car["metodo"] = metodo
     if clase == "SIN_TOS":
         return {"clase": clase, "mensaje": "No se detectó tos; grabe de nuevo"}
     a = AnalisisTos(id_clinica=tenant_id, id_paciente=pac.id_paciente, clase=clase, confianza=conf,
                     episodios=car["episodios"], caracteristicas=car)
     db.add(a)
     db.commit()
-    return {"id": a.id, "clase": clase, "confianza": conf, "episodios": car["episodios"],
+    return {"id": a.id, "clase": clase, "confianza": conf, "episodios": car["episodios"], "metodo": metodo,
             "aviso": "Resultado orientativo: no reemplaza la evaluación médica"}
 
 
@@ -465,7 +524,7 @@ class TomaIn(BaseModel):
 
 def _normalizar(t: str) -> str:
     import unicodedata
-    t = unicodedata.normalize("NFKD", t).encode("ascii", "ignore").decode().lower()
+    t = unicodedata.normalize("NFKD", t).encode("ascii", "ignore").decode().lower().replace("_", " ")
     return t.split()[0] if t.split() else ""
 
 
@@ -483,9 +542,58 @@ def registrar_toma(datos: TomaIn, db: Db, user: UsuarioActual, tenant_id: Tenant
                         medicamento_esperado=datos.medicamento_esperado, medicamento_detectado=datos.detectado,
                         confianza=datos.confianza, tipo=tipo)
     db.add(t)
+    id_dosis = _marcar_dosis(db, tenant_id, datos) if tipo in ("VERIFICADA", "MANUAL") else None
     db.commit()
-    return {"id": t.id, "tipo": tipo,
+    return {"id": t.id, "tipo": tipo, "id_dosis": id_dosis,
             "mensaje": "El medicamento no coincide con su tratamiento" if tipo == "ALERTA" else "Toma registrada"}
+
+
+def _marcar_dosis(db, tenant_id: int, datos: TomaIn) -> Optional[int]:
+    """CU17: marca como INGERIDA la dosis pendiente más cercana a la hora actual de ese medicamento."""
+    from app.modules.medical_records.tratamientos.models import TratamientoDosis, TratamientoMedicamento
+    if datos.id_tratamiento is None:
+        return None
+    ahora = _ahora()
+    meds = db.query(TratamientoMedicamento).filter_by(id_clinica=tenant_id, id_tratamiento=datos.id_tratamiento,
+                                                      estado="ACTIVO").all()
+    clave = _normalizar(datos.medicamento_esperado)
+    ids = [m.id_medicamento_plan for m in meds if _normalizar(m.medicamento_nombre) == clave]
+    if not ids:
+        return None
+    pendientes = db.query(TratamientoDosis).filter(
+        TratamientoDosis.id_clinica == tenant_id, TratamientoDosis.id_medicamento_plan.in_(ids),
+        TratamientoDosis.estado.in_(["PENDIENTE", "POSPUESTA"]), TratamientoDosis.cancelada_en_utc.is_(None),
+        TratamientoDosis.programada_en_utc <= ahora + timedelta(hours=2)).all()
+    if not pendientes:
+        return None
+    def _dist(d):
+        p = d.programada_en_utc if d.programada_en_utc.tzinfo else d.programada_en_utc.replace(tzinfo=timezone.utc)
+        return abs((p - ahora).total_seconds())
+    dosis = min(pendientes, key=_dist)
+    dosis.estado, dosis.efectiva_en_utc, dosis.registrada_en_utc = "INGERIDA", ahora, ahora
+    dosis.nota = f"Verificada con cámara (CU45): {datos.detectado or 'registro manual'}"
+    return dosis.id_dosis
+
+
+class TomaFotoIn(BaseModel):
+    medicamento_esperado: str
+    id_tratamiento: Optional[int] = None
+    foto: str = Field(min_length=100, description="JPEG en base64 de la pastilla")
+
+
+@router.post("/tomas-medicamento/foto", status_code=201)
+def registrar_toma_foto(datos: TomaFotoIn, db: Db, user: UsuarioActual, tenant_id: Tenant):
+    """CU45 con YOLO: el servidor reconoce la pastilla en la foto y registra la toma."""
+    exigir_rol(user, PACIENTE)
+    try:
+        r = A.reconocer_pastilla(datos.foto)
+    except Exception:  # noqa: BLE001
+        raise HTTPException(422, "La imagen no es válida")
+    if r is None:
+        raise HTTPException(503, "El modelo de reconocimiento de pastillas aún no fue entrenado")
+    detectado, confianza = r
+    return registrar_toma(TomaIn(medicamento_esperado=datos.medicamento_esperado, id_tratamiento=datos.id_tratamiento,
+                                 detectado=detectado, confianza=confianza), db, user, tenant_id)
 
 
 # ============================================================ CU46 Inasistencias
@@ -538,16 +646,55 @@ def actuar_riesgo(id_cita: int, accion: Literal["recordatorio", "reasignar"], db
     if r is None:
         raise HTTPException(404, "Primero calcule el riesgo de la cita")
     cita = _cita_de_entidad(db, id_cita, tenant_id)
+    reasignado = None
     if accion == "reasignar":
         if cita.estado == "CONFIRMADA":
             raise HTTPException(409, "La cita ya fue confirmada por el paciente")
-        cita.estado = "CANCELADA"   # el hook de CU07 ofrece el cupo a la lista de espera
+        cita.estado = "CANCELADA"
         r.accion = "REASIGNADA"
     else:
         r.accion = "RECORDATORIO"
     auditar(db, user, tenant_id, "riesgos_inasistencia", r.id, accion.upper(), f"Cita {id_cita}")
     db.commit()
-    return {"id_cita": id_cita, "accion": r.accion}
+    if accion == "reasignar":
+        # CU07: el cupo liberado se ofrece al siguiente paciente de la lista de espera
+        from app.modules.appointments.lista_espera.service import reasignar_por_cancelacion
+        from app.modules.communications.notificaciones.hooks import notificar_cita_actualizada
+        try:
+            res = reasignar_por_cancelacion(db, cita)
+            reasignado = getattr(res, "id_inscripcion", None) if res is not None else None
+        except Exception:  # noqa: BLE001 - la cancelación ya quedó registrada
+            db.rollback()
+        notificar_cita_actualizada(db, cita, "CANCELADA", False)
+    notificado = None
+    if accion == "recordatorio":
+        try:
+            notificado = _recordatorio_reforzado(db, cita)
+        except Exception:  # noqa: BLE001 - la acción queda registrada aunque el envío falle
+            db.rollback()
+            notificado = False
+    return {"id_cita": id_cita, "accion": r.accion, "inscripcion_reasignada": reasignado, "notificado": notificado}
+
+
+def _recordatorio_reforzado(db, cita: Cita) -> bool:
+    """CU20: recordatorio adicional por todos los canales pidiendo confirmar la cita."""
+    from app.modules.communications.notificaciones.service import NotificacionService
+    pac = db.get(Paciente, cita.id_paciente)
+    if pac is None or not getattr(pac, "id_usuario", None):
+        return False
+    srv = NotificacionService(db)
+    srv.emitir_notificacion(
+        id_usuario=int(pac.id_usuario), id_clinica=cita.id_clinica, tipo="RECORDATORIO_CITA",
+        titulo="Confirme su cita", mensaje=f"Tiene una consulta el {cita.fecha_cita} a las {cita.hora_inicio}. "
+        "Por favor confírmela; si no puede asistir, cancélela para liberar el turno.",
+        canal_objetivo="MULTI", canal_badge="Push", recurso_tipo="CITA", recurso_id=str(cita.id_cita),
+        idempotency_key=f"riesgo-recordatorio-{cita.id_cita}-{date.today()}")
+    try:
+        srv.procesar_outbox(limite=5)
+    except Exception:  # noqa: BLE001
+        pass
+    db.commit()
+    return True
 
 
 # ============================================================ CU47 Epidemiología
@@ -659,6 +806,35 @@ def exportar_fhir(id_paciente: int, db: Db, user: UsuarioActual, tenant_id: Tena
     auditar(db, user, tenant_id, "intercambios_fhir", reg.id, "EXPORTAR_FHIR", f"{len(b['entry'])} recursos")
     db.commit()
     return b
+
+
+HAPI_BASE = "https://hapi.fhir.org/baseR4"
+
+
+@router.post("/fhir/validar-hapi/{id_paciente}")
+def validar_en_hapi(id_paciente: int, db: Db, user: UsuarioActual, tenant_id: Tenant):
+    """CU48: valida el Bundle del paciente contra el servidor público de pruebas HAPI FHIR ($validate).
+
+    Solo para datos de prueba: el servidor HAPI es público.
+    """
+    import httpx
+    exigir_rol(user, MEDICO, ADMIN)
+    p = paciente_de_entidad(db, id_paciente, tenant_id)
+    if not consentimiento_vigente(db, id_paciente, tenant_id, "DATOS"):
+        raise HTTPException(403, "El paciente no tiene consentimiento vigente para compartir datos (CU37)")
+    signos = (db.query(SignoVital).join(Cita, Cita.id_cita == SignoVital.id_cita)
+              .filter(Cita.id_paciente == id_paciente, SignoVital.id_clinica == tenant_id).all())
+    b = bundle_paciente(p, signos)
+    try:
+        r = httpx.post(f"{HAPI_BASE}/Bundle/$validate", json=b, timeout=30,
+                       headers={"Content-Type": "application/fhir+json", "Accept": "application/fhir+json"})
+    except httpx.HTTPError as e:
+        raise HTTPException(502, f"No se pudo contactar al servidor HAPI: {e}")
+    oo = r.json() if r.headers.get("content-type", "").find("json") >= 0 else {}
+    problemas = [{"severidad": i.get("severity"), "detalle": i.get("diagnostics")}
+                 for i in oo.get("issue", []) if i.get("severity") in ("error", "fatal")]
+    return {"servidor": HAPI_BASE, "http": r.status_code, "valido": r.status_code == 200 and not problemas,
+            "errores": problemas, "recursos": len(b["entry"])}
 
 
 class ImportarIn(BaseModel):

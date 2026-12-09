@@ -103,16 +103,139 @@ def clasificar_tos(c: Dict[str, float]):
     return ("SECA", round(prob_seca, 3)) if prob_seca >= 0.5 else ("PRODUCTIVA", round(1 - prob_seca, 3))
 
 
+# ---------------------------------------------------------------- CU44 modelo entrenado (COUGHVID)
+def _mel_banco(fs: int, n_fft: int, n_mel: int = 40) -> np.ndarray:
+    def hz2mel(h): return 2595 * np.log10(1 + h / 700)
+    def mel2hz(m): return 700 * (10 ** (m / 2595) - 1)
+    puntos = mel2hz(np.linspace(hz2mel(50), hz2mel(fs / 2), n_mel + 2))
+    bins = np.floor((n_fft + 1) * puntos / fs).astype(int)
+    banco = np.zeros((n_mel, n_fft // 2 + 1))
+    for m in range(1, n_mel + 1):
+        a, b, c = bins[m - 1], bins[m], bins[m + 1]
+        for k in range(a, b):
+            banco[m - 1, k] = (k - a) / max(b - a, 1)
+        for k in range(b, c):
+            banco[m - 1, k] = (c - k) / max(c - b, 1)
+    return banco
+
+
+def vector_tos(muestras: Sequence[float], fs: int) -> np.ndarray:
+    """46 características: media y desvío de 20 MFCC + centroide, ZCR y energía (media y desvío)."""
+    x = np.asarray(muestras, dtype=float)
+    if len(x) < fs // 2:
+        raise ValueError("Audio demasiado corto")
+    x = x / (np.abs(x).max() + 1e-9)
+    n_fft, paso = int(0.025 * fs), int(0.010 * fs)
+    tramas = np.array([x[i:i + n_fft] for i in range(0, len(x) - n_fft, paso)])
+    energia = (tramas ** 2).mean(axis=1)
+    activo = energia > max(4 * np.median(energia), 1e-6)
+    if activo.sum() >= 5:
+        tramas, energia = tramas[activo], energia[activo]
+    esp = np.abs(np.fft.rfft(tramas * np.hanning(n_fft), axis=1)) ** 2
+    mel = np.log(esp @ _mel_banco(fs, n_fft).T + 1e-10)
+    k = np.arange(mel.shape[1])
+    dct = np.cos(np.pi / mel.shape[1] * (k + 0.5)[None, :] * np.arange(20)[:, None])
+    mfcc = mel @ dct.T
+    f = np.fft.rfftfreq(n_fft, 1 / fs)
+    centroide = (esp * f).sum(axis=1) / (esp.sum(axis=1) + 1e-9) / 1000
+    zcr = (np.abs(np.diff(np.sign(tramas), axis=1)) > 0).mean(axis=1)
+    loge = np.log(energia + 1e-10)
+    return np.concatenate([mfcc.mean(0), mfcc.std(0), [centroide.mean(), centroide.std(), zcr.mean(), zcr.std(),
+                                                       loge.mean(), loge.std()]])
+
+
+_MODELO_TOS = None
+
+
+def modelo_tos():
+    """Red neuronal pequeña (MLP) entrenada con COUGHVID; pesos en modelos/tos_mlp.json."""
+    global _MODELO_TOS
+    if _MODELO_TOS is None:
+        import json
+        from pathlib import Path
+        ruta = Path(__file__).parent / "modelos" / "tos_mlp.json"
+        if not ruta.exists():
+            return None
+        _MODELO_TOS = json.loads(ruta.read_text())
+    return _MODELO_TOS
+
+
+def predecir_tos(v: np.ndarray, m: dict):
+    """Propagación hacia adelante del MLP exportado (ReLU + softmax)."""
+    h = (np.asarray(v) - np.asarray(m["media"])) / np.asarray(m["escala"])
+    capas = list(zip(m["pesos"], m["sesgos"]))
+    for i, (w, b) in enumerate(capas):
+        h = h @ np.asarray(w) + np.asarray(b)
+        if i < len(capas) - 1:
+            h = np.maximum(h, 0)
+    if h.size == 1:  # binario: scikit-learn deja una sola neurona sigmoide = P(clases[1])
+        p1 = float(1 / (1 + np.exp(-h[0])))
+        p = np.array([1 - p1, p1])
+    else:
+        e = np.exp(h - h.max())
+        p = e / e.sum()
+    i = int(p.argmax())
+    return m["clases"][i], round(float(p[i]), 3)
+
+
 # ---------------------------------------------------------------- CU43 priorización
 PALABRAS_ALTA = {"sangrado": 3, "sangra": 3, "pus": 2, "fiebre": 2, "hinchazón": 1.5, "hinchado": 1.5,
                  "dolor intenso": 3, "negro": 2, "crece": 1.5, "infección": 2, "supura": 2}
 PALABRAS_BAJA = {"leve": -1, "pequeño": -0.5, "estético": -1.5, "control": -1}
 
 
-def priorizar(descripcion: str, n_fotos: int):
+_MODELO_PIEL = None
+
+
+def modelo_piel():
+    """MobileNetV3 ajustado con ISIC (ONNX). Devuelve (sesión, configuración) o None si no está disponible."""
+    global _MODELO_PIEL
+    if _MODELO_PIEL is None:
+        import json
+        from pathlib import Path
+        ruta = Path(__file__).parent / "modelos" / "piel.onnx"
+        try:
+            import onnxruntime as ort
+            _MODELO_PIEL = (ort.InferenceSession(str(ruta), providers=["CPUExecutionProvider"]),
+                            json.loads(ruta.with_suffix(".json").read_text()))
+        except Exception:  # noqa: BLE001 - sin modelo se prioriza solo por texto
+            return None
+    return _MODELO_PIEL
+
+
+def probabilidad_lesion(fotos_b64: Sequence[str]):
+    """Probabilidad máxima de lesión sospechosa entre las fotos (None si no hay modelo o fotos válidas)."""
+    import base64
+    import io
+    m = modelo_piel()
+    if m is None or not fotos_b64:
+        return None
+    from PIL import Image
+    ses, cfg = m
+    t = cfg["tam"]
+    probs = []
+    for f in fotos_b64:
+        try:
+            img = Image.open(io.BytesIO(base64.b64decode(f.split(",")[-1]))).convert("RGB")
+        except Exception:  # noqa: BLE001
+            continue
+        lado = min(img.size)
+        img = img.crop(((img.width - lado) // 2, (img.height - lado) // 2,
+                        (img.width + lado) // 2, (img.height + lado) // 2)).resize((t, t))
+        x = (np.asarray(img, np.float32) / 255 - np.array(cfg["media"], np.float32)) / np.array(cfg["desv"], np.float32)
+        logits = ses.run(None, {"imagen": x.transpose(2, 0, 1)[None]})[0][0]
+        e = np.exp(logits - logits.max())
+        probs.append(float(e[cfg["clases"].index("maligna")] / e.sum()))
+    return round(max(probs), 3) if probs else None
+
+
+def priorizar(descripcion: str, n_fotos: int, prob_imagen: float | None = None):
+    """Prioridad combinando la IA de imagen (si hay foto) con señales de alarma del texto."""
     t = descripcion.lower()
     puntaje = sum(p for k, p in PALABRAS_ALTA.items() if k in t) + sum(p for k, p in PALABRAS_BAJA.items() if k in t)
     puntaje += 0.3 * min(n_fotos, 3)
+    if prob_imagen is not None:
+        puntaje += 6 * (prob_imagen - 0.5)
     prob = 1 / (1 + math.exp(-(puntaje - 2)))
     if prob >= 0.7:
         return "ALTA", round(prob, 3), 4
@@ -155,3 +278,43 @@ def umbral_semanal(historial: List[int]) -> float:
 def lunes(d: date) -> date:
     from datetime import timedelta
     return d - timedelta(days=d.weekday())
+
+
+# ---------------------------------------------------------------- CU45 YOLOv8n-cls (pastillas)
+_MODELO_PASTILLAS = None
+
+
+def modelo_pastillas():
+    """YOLOv8n-cls entrenado con fotos de las pastillas (ONNX). None si aún no fue entrenado."""
+    global _MODELO_PASTILLAS
+    if _MODELO_PASTILLAS is None:
+        import json
+        from pathlib import Path
+        ruta = Path(__file__).parent / "modelos" / "pastillas.onnx"
+        try:
+            import onnxruntime as ort
+            ses = ort.InferenceSession(str(ruta), providers=["CPUExecutionProvider"])
+            _MODELO_PASTILLAS = (ses, json.loads(ruta.with_suffix(".json").read_text()))
+        except Exception:  # noqa: BLE001
+            return None
+    return _MODELO_PASTILLAS
+
+
+def reconocer_pastilla(foto_b64: str):
+    """Devuelve (medicamento, confianza) con el mismo preprocesado de Ultralytics (recorte central, 0..1)."""
+    import base64
+    import io
+    from PIL import Image
+    m = modelo_pastillas()
+    if m is None:
+        return None
+    ses, cfg = m
+    t = cfg["tam"]
+    img = Image.open(io.BytesIO(base64.b64decode(foto_b64.split(",")[-1]))).convert("RGB")
+    lado = min(img.size)
+    img = img.crop(((img.width - lado) // 2, (img.height - lado) // 2,
+                    (img.width + lado) // 2, (img.height + lado) // 2)).resize((t, t))
+    x = (np.asarray(img, np.float32) / 255).transpose(2, 0, 1)[None]
+    p = ses.run(None, {ses.get_inputs()[0].name: x})[0][0]
+    i = int(np.argmax(p))
+    return cfg["clases"][i], round(float(p[i]), 3)

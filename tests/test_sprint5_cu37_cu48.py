@@ -120,6 +120,23 @@ class Sprint5Test(unittest.TestCase):
         r = self.como("RECEPCION").post(f"{P}/identidad/{pend[0]['id']}/aprobar")
         self.assertEqual(r.json()["estado"], "VERIFICADO")
 
+    def test_cu39_deepface_verifica(self):
+        from unittest import mock
+        foto = "A" * 200
+        c = self.como("PACIENTE")
+        with mock.patch("app.modules.sprint5.router._comparar_deepface", return_value=(True, 0.71)):
+            r = c.post(f"{P}/identidad/verificar-fotos", json={"foto_documento": foto, "selfie": foto, "prueba_vida_ok": True})
+        self.assertEqual(r.json()["estado"], "VERIFICADO")
+        self.assertEqual(r.json()["metodo"], "DeepFace Facenet")
+        with mock.patch("app.modules.sprint5.router._comparar_deepface", side_effect=ValueError("sin rostro")):
+            r = self.como("PACIENTE").post(f"{P}/identidad/verificar-fotos",
+                                          json={"foto_documento": foto, "selfie": foto, "prueba_vida_ok": True})
+        self.assertIn(r.status_code, (409, 422))
+        from app.modules.sprint5.models import VerificacionIdentidad
+        with self.S() as s:  # deja al paciente sin verificar para las demás pruebas de CU39
+            s.query(VerificacionIdentidad).delete()
+            s.commit()
+
     def test_cu39_similitud(self):
         v = [1.0] * 32
         self.assertAlmostEqual(A.similitud_coseno(v, v), 1.0, places=5)
