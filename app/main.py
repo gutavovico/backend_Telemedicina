@@ -30,6 +30,7 @@ from app.modules.medical_records.prescriptions.service import PrescriptionError
 from app.modules.medical_records.tratamientos.router import treatment_error_handler
 from app.modules.medical_records.tratamientos.service import TreatmentError
 from app.modules.backup.router import router as backup_router
+from app.modules.sprint5.router import router as sprint5_router
 from app.modules.backup import scheduler as backup_scheduler
 from app.modules.auth.planes.router import router as planes_router, plan_error_handler
 from app.modules.auth.planes.service import PlanError
@@ -130,6 +131,7 @@ app.include_router(roles_permissions_router)
 app.include_router(roles_permissions_router, prefix="/auth")
 app.include_router(roles_permissions_router, prefix="/api/v1")
 app.include_router(audit_router)
+app.include_router(sprint5_router, prefix="/api/v1")
 app.include_router(audit_router, prefix="/api/v1")
 app.include_router(audit_router, prefix="/auth")
 

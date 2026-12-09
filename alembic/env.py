@@ -58,6 +58,7 @@ from app.modules.medical_records.laboratory_sync.models import (  # noqa: F401
     FuenteLaboratorio, SincronizacionLaboratorio, SincronizacionLaboratorioItem,
 )
 from app.modules.medical_records.laboratory_results.models import ResultadoLaboratorio  # noqa: F401
+import app.modules.sprint5.models  # noqa: F401,E402  (CU37-CU48)
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
