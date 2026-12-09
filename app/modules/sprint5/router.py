@@ -297,6 +297,34 @@ def _comparar_sface(doc_b64: str, selfie_b64: str):
     return sim >= 0.363, round(sim, 4)  # umbral coseno publicado por OpenCV para SFace
 
 
+def _comparar_facenet_onnx(doc_b64: str, selfie_b64: str):
+    """Facenet de DeepFace (mismos pesos) exportado a ONNX: corre sin TensorFlow en el servidor gratis.
+    Detección con YuNet; se compara con distancia coseno y el umbral de DeepFace para Facenet (0.40)."""
+    import cv2
+    import numpy as np
+    import onnxruntime as ort
+    m = Path(__file__).parent / "modelos"
+    ses = ort.InferenceSession(str(m / "facenet.onnx"), providers=["CPUExecutionProvider"])
+
+    def vector(b64):
+        im = _imagen_bgr(b64)
+        esc = 640 / max(im.shape[:2])
+        if esc < 1:
+            im = cv2.resize(im, None, fx=esc, fy=esc)
+        det = cv2.FaceDetectorYN.create(str(m / "rostro_yunet.onnx"), "", (im.shape[1], im.shape[0]), 0.8)
+        _, caras = det.detect(im)
+        if caras is None or len(caras) == 0:
+            raise ValueError("sin rostro")
+        x, y, w, h = [int(round(v)) for v in max(caras, key=lambda c: c[2] * c[3])[:4]]
+        cara = im[max(y, 0):y + h, max(x, 0):x + w][:, :, ::-1]  # RGB como DeepFace
+        cara = cv2.resize(cara, (160, 160)).astype(np.float32)[None] / 255.0
+        return ses.run(None, {"rostro": cara})[0][0]
+
+    a, b = vector(doc_b64), vector(selfie_b64)
+    dist = 1 - float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b)))
+    return dist <= 0.40, round(1 - dist, 4)
+
+
 def _comparar_deepface(doc_b64: str, selfie_b64: str):
     """DeepFace (Facenet): servicio remoto (DEEPFACE_URL), o local si está instalado; si no, SFace de OpenCV."""
     import os
@@ -315,6 +343,8 @@ def _comparar_deepface(doc_b64: str, selfie_b64: str):
     try:
         from deepface import DeepFace
     except ImportError:
+        if (Path(__file__).parent / "modelos" / "facenet.onnx").exists():
+            return (*_comparar_facenet_onnx(doc_b64, selfie_b64), "DeepFace Facenet (ONNX)")
         return (*_comparar_sface(doc_b64, selfie_b64), "OpenCV SFace")
     r = DeepFace.verify(_imagen_bgr(doc_b64), _imagen_bgr(selfie_b64), model_name="Facenet",
                         detector_backend="opencv", enforce_detection=True)
